@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 import atexit
 import csv
@@ -67,6 +66,13 @@ GROUP_ID_BASE = 100
 # --- Attack onset/end files (S2-3, S2-7) ---
 ATTACK_START_FILE = "/tmp/attack_start_ts"
 ATTACK_END_FILE = "/tmp/attack_end_ts"
+
+# --- New Metrics Config (Metrics 1-4) ---
+_raw_legit_macs = os.getenv("LEGIT_MACS", "").strip()
+LEGIT_MACS = {
+    m.strip().lower() for m in _raw_legit_macs.split(",") if m.strip()
+}
+PROBE_CSV = os.getenv("PROBE_CSV", f"/tmp/legit_probe_{SDN_MODE}.csv")
 
 UINT64_MAX = (1 << 64) - 1
 
@@ -179,6 +185,29 @@ class ShortestPathMesh(app_manager.RyuApp):
         self._metrics_rows = []
         self._summary_printed = False
 
+        # --- New Metrics State (Metrics 1, 2, 4, 5) ---
+        # Metric 1 & 2: Legit & attack flow/port tracking
+        self._legit_flow_pps = {}       # (dpid, in_port, eth_dst) -> latest pps
+        self._attack_flow_pps = {}      # (dpid, in_port, eth_dst) -> latest pps
+        self._legit_ports = set()       # set of (dpid, port_no) where LEGIT_MACS appeared
+        self._port_legit_pkts = {}      # (dpid, port_no) -> cumulative legit pkt count
+        self._attack_ports = set()      # set of (dpid, port_no) with non-legit traffic
+        self._interval_legit_drops = 0
+        self._interval_attack_drops = 0
+
+        # Metric 4: False positive tracking
+        self._false_positive_count = 0
+
+        # Metric 5: Control-plane message counters
+        self._msg_counts = {
+            "flow_mod": 0,
+            "group_mod": 0,
+            "port_stats_req": 0,
+            "flow_stats_req": 0,
+            "packet_out": 0,
+        }
+        self._prev_msg_counts = dict(self._msg_counts)
+
         self._proc = psutil.Process(os.getpid()) if HAS_PSUTIL else None
 
         cfg = "/tmp/leo_topology.json"
@@ -200,19 +229,29 @@ class ShortestPathMesh(app_manager.RyuApp):
         self.logger.info(
             "=== Controller started | MODE=%s | POLL=%.1fs | PPS_THRESHOLD=%.1f "
             "| PORT_PPS_THRESHOLD=%.1f | CONTROL_DELAY=%.3fs "
-            "| HOP_STRETCH_MAX=%d | DISPERSION_WINDOW=%.0fs | MULTIPATH_K=%d | CSV=%s ===",
+            "| HOP_STRETCH_MAX=%d | DISPERSION_WINDOW=%.0fs | MULTIPATH_K=%d "
+            "| LEGIT_MACS=%d | PROBE_CSV=%s | CSV=%s ===",
             self.mode, POLL_INTERVAL, PPS_THRESHOLD, PORT_PPS_THRESHOLD,
             CONTROL_DELAY, HOP_STRETCH_MAX, DISPERSION_WINDOW_S, MULTIPATH_K,
-            METRICS_CSV,
+            len(LEGIT_MACS), PROBE_CSV, METRICS_CSV,
         )
 
         self.monitor_thread = hub.spawn(self._monitor_loop)
+
+    # ------------------------------------------------------------------
+    # Control-plane send wrapper (Metric 5)
+    # ------------------------------------------------------------------
+    def _send(self, dp, msg, kind):
+        if kind in self._msg_counts:
+            self._msg_counts[kind] += 1
+        dp.send_msg(msg)
 
     # ------------------------------------------------------------------
     # CSV & Shutdown Summary
     # ------------------------------------------------------------------
     def _init_csv(self):
         self._csv_fields = [
+            # Original 19 columns (exact names and order preserved)
             "timestamp",
             "mode",
             "packet_in_rate_pps",
@@ -232,6 +271,21 @@ class ShortestPathMesh(app_manager.RyuApp):
             "last_ttm_delivery_s",
             "last_ttm_total_s",
             "port_level_mitigations",
+            # Appended new columns (Metrics 1-5 + P50/P99 hop stretch)
+            "legit_tx_pps",
+            "legit_dropped_pkts",
+            "attack_tx_pps",
+            "attack_dropped_pkts",
+            "rtt_ms_p50",
+            "rtt_ms_p95",
+            "false_positive_rate",
+            "false_positive_count",
+            "flow_mod_rate_pps",
+            "group_mod_rate_pps",
+            "stats_req_rate_pps",
+            "packet_out_rate_pps",
+            "hop_stretch_p50",
+            "hop_stretch_p99",
         ]
         with open(METRICS_CSV, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=self._csv_fields)
@@ -256,17 +310,23 @@ class ShortestPathMesh(app_manager.RyuApp):
             return
 
         def avg(key):
-            vals = [float(r[key]) for r in self._metrics_rows if r[key] != ""]
+            vals = [float(r[key]) for r in self._metrics_rows if r.get(key, "") != ""]
             return sum(vals) / len(vals) if vals else 0.0
 
         def mx(key):
-            vals = [float(r[key]) for r in self._metrics_rows if r[key] != ""]
+            vals = [float(r[key]) for r in self._metrics_rows if r.get(key, "") != ""]
             return max(vals) if vals else 0.0
 
+        def has_vals(key):
+            return any(r.get(key, "") != "" for r in self._metrics_rows)
+
         total_drops = sum(int(r["interval_dropped_pkts"]) for r in self._metrics_rows)
+        total_legit_drops = sum(int(r["legit_dropped_pkts"]) for r in self._metrics_rows)
+        total_attack_drops = sum(int(r["attack_dropped_pkts"]) for r in self._metrics_rows)
         avg_ttd = sum(self._ttd_list) / len(self._ttd_list) if self._ttd_list else 0.0
         avg_ttmd = sum(self._ttm_delivery_list) / len(self._ttm_delivery_list) if self._ttm_delivery_list else 0.0
         avg_ttmt = sum(self._ttm_total_list) / len(self._ttm_total_list) if self._ttm_total_list else 0.0
+        fp_rate = self._false_positive_count / max(self._mitigation_count, 1)
 
         print("\n" + "=" * 62)
         print(f"  SUMMARY REPORT  |  SDN_MODE = {self.mode.upper()}")
@@ -279,13 +339,29 @@ class ShortestPathMesh(app_manager.RyuApp):
         print(f"  Total dropped packets   : {total_drops}")
         print(f"  Avg CPU / Memory        : {avg('cpu_pct'):.2f}% / {avg('mem_mb'):.2f} MB")
         print(f"  Avg Actual / Short Hops : {avg('avg_actual_hops'):.2f} / {avg('avg_shortest_hops'):.2f} (stretch={avg('hop_stretch'):.2f}x)")
-        print(f"  Hop stretch P95         : {avg('hop_stretch_p95'):.2f}x")
+        print(f"  Hop stretch P50/P95/P99 : {avg('hop_stretch_p50'):.2f}x / {avg('hop_stretch_p95'):.2f}x / {avg('hop_stretch_p99'):.2f}x")
         print(f"  Reactive Mitigations    : {self._mitigation_count}")
         print(f"  Port-level mitigations  : {sum(int(r['port_level_mitigations']) for r in self._metrics_rows)}")
         if self._ttd_list:
             print(f"  Avg TTD                 : {avg_ttd:.3f}s")
             print(f"  Avg TTM (delivery only) : {avg_ttmd:.3f}s")
             print(f"  Avg TTM (total)         : {avg_ttmt:.3f}s")
+        print("-" * 62)
+        print("  EXTENDED METRICS (1-5)")
+        print("-" * 62)
+        print(f"  Avg Legit TX PPS        : {avg('legit_tx_pps'):.2f} pkt/s")
+        print(f"  Total Legit Drops (prx) : {total_legit_drops}")
+        print(f"  Avg Attack TX PPS       : {avg('attack_tx_pps'):.2f} pkt/s")
+        print(f"  Total Attack Drops (prx): {total_attack_drops}")
+        if has_vals("rtt_ms_p50"):
+            print(f"  Avg RTT P50 / P95       : {avg('rtt_ms_p50'):.2f} ms / {avg('rtt_ms_p95'):.2f} ms")
+        else:
+            print(f"  Avg RTT P50 / P95       : N/A (no probe CSV)")
+        print(f"  False Positives / Rate  : {self._false_positive_count} / {fp_rate:.4f}")
+        print(f"  Avg FlowMod rate        : {avg('flow_mod_rate_pps'):.2f} msg/s (total={self._msg_counts['flow_mod']})")
+        print(f"  Avg GroupMod rate       : {avg('group_mod_rate_pps'):.2f} msg/s (total={self._msg_counts['group_mod']})")
+        print(f"  Avg StatsReq rate       : {avg('stats_req_rate_pps'):.2f} msg/s (total={self._msg_counts['port_stats_req'] + self._msg_counts['flow_stats_req']})")
+        print(f"  Avg PacketOut rate      : {avg('packet_out_rate_pps'):.2f} msg/s (total={self._msg_counts['packet_out']})")
         print(f"  CSV saved to            : {METRICS_CSV}")
         print("=" * 62 + "\n")
 
@@ -355,10 +431,12 @@ class ShortestPathMesh(app_manager.RyuApp):
                 [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)],
             )
         ]
-        dp.send_msg(
+        self._send(
+            dp,
             parser.OFPFlowMod(
                 datapath=dp, priority=0, match=parser.OFPMatch(), instructions=inst
-            )
+            ),
+            "flow_mod",
         )
 
     @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
@@ -369,11 +447,31 @@ class ShortestPathMesh(app_manager.RyuApp):
         if ev.state == MAIN_DISPATCHER:
             self.datapaths[dp.id] = dp
         elif ev.state == DEAD_DISPATCHER:
-            self.datapaths.pop(dp.id, None)
-            self._flow_counts.pop(dp.id, None)
+            dpid = dp.id
+            self.datapaths.pop(dpid, None)
+            self._flow_counts.pop(dpid, None)
             for m, (d, _) in list(self.hosts.items()):
-                if d == dp.id:
+                if d == dpid:
                     del self.hosts[m]
+            # Clean up new tracking dicts for disconnected switch
+            for k in [k for k in self._legit_flow_pps if k[0] == dpid]:
+                del self._legit_flow_pps[k]
+            for k in [k for k in self._attack_flow_pps if k[0] == dpid]:
+                del self._attack_flow_pps[k]
+            self._legit_ports = {p for p in self._legit_ports if p[0] != dpid}
+            self._attack_ports = {p for p in self._attack_ports if p[0] != dpid}
+            for k in [k for k in self._port_legit_pkts if k[0] == dpid]:
+                del self._port_legit_pkts[k]
+            for k in [k for k in self._prev_port_stats if k[0] == dpid]:
+                del self._prev_port_stats[k]
+            for k in [k for k in self._prev_flow_stats if k[0] == dpid]:
+                del self._prev_flow_stats[k]
+            for k in [k for k in self._prev_port_agg if k[0] == dpid]:
+                del self._prev_port_agg[k]
+            for k in [k for k in self._blocked_flows if k[0] == dpid]:
+                del self._blocked_flows[k]
+            for k in [k for k in self._blocked_ports if k[0] == dpid]:
+                del self._blocked_ports[k]
 
     # ------------------------------------------------------------------
     # Routing Helpers (Strategy 1: hop-bounded, windowed, symmetric)
@@ -465,14 +563,16 @@ class ShortestPathMesh(app_manager.RyuApp):
             for p in out_ports
         ]
         cmd = ofp.OFPGC_ADD if is_new else ofp.OFPGC_MODIFY
-        dp.send_msg(
+        self._send(
+            dp,
             parser.OFPGroupMod(
                 datapath=dp,
                 command=cmd,
                 type_=ofp.OFPGT_SELECT,
                 group_id=group_id,
                 buckets=buckets,
-            )
+            ),
+            "group_mod",
         )
 
     def _alloc_group_id(self):
@@ -520,6 +620,8 @@ class ShortestPathMesh(app_manager.RyuApp):
     def _learn_host(self, mac, dpid, port):
         if is_multicast(mac):
             return
+        if mac.lower() in LEGIT_MACS:
+            self._legit_ports.add((dpid, port))
         if self.hosts.get(mac) == (dpid, port):
             return
         self.hosts[mac] = (dpid, port)
@@ -565,12 +667,14 @@ class ShortestPathMesh(app_manager.RyuApp):
                     dp.ofproto.OFPIT_APPLY_ACTIONS, [parser.OFPActionOutput(pout)]
                 )
             ]
-            dp.send_msg(
+            self._send(
+                dp,
                 parser.OFPFlowMod(
                     datapath=dp, cookie=FLOW_COOKIE, priority=FLOW_PRIORITY,
                     idle_timeout=IDLE_TIMEOUT, hard_timeout=HARD_TIMEOUT,
                     match=match, instructions=inst,
-                )
+                ),
+                "flow_mod",
             )
 
     def _install_multipath(self, src_mac, dst_mac, src_loc, dst_loc, paths):
@@ -617,12 +721,14 @@ class ShortestPathMesh(app_manager.RyuApp):
                 src_dp.ofproto.OFPIT_APPLY_ACTIONS, [sp.OFPActionGroup(gid)]
             )
         ]
-        src_dp.send_msg(
+        self._send(
+            src_dp,
             sp.OFPFlowMod(
                 datapath=src_dp, cookie=FLOW_COOKIE, priority=FLOW_PRIORITY,
                 idle_timeout=IDLE_TIMEOUT, hard_timeout=HARD_TIMEOUT,
                 match=src_match, instructions=src_inst,
-            )
+            ),
+            "flow_mod",
         )
 
         # Downstream switches: install per-path segment entries
@@ -643,16 +749,18 @@ class ShortestPathMesh(app_manager.RyuApp):
                         dp.ofproto.OFPIT_APPLY_ACTIONS, [parser.OFPActionOutput(pout)]
                     )
                 ]
-                dp.send_msg(
+                self._send(
+                    dp,
                     parser.OFPFlowMod(
                         datapath=dp, cookie=FLOW_COOKIE, priority=FLOW_PRIORITY,
                         idle_timeout=IDLE_TIMEOUT, hard_timeout=HARD_TIMEOUT,
                         match=match, instructions=inst,
-                    )
+                    ),
+                    "flow_mod",
                 )
 
     # ------------------------------------------------------------------
-    # Strategy 2: Mitigation with fixes S2-1..S2-7
+    # Strategy 2: Mitigation with fixes S2-1..S2-7 + Metric 4 (FP rate)
     # ------------------------------------------------------------------
     def _read_attack_start_ts(self):
         """S2-3: read honest attack onset timestamp from attack script."""
@@ -684,15 +792,25 @@ class ShortestPathMesh(app_manager.RyuApp):
                 match_kwargs["eth_dst"] = eth_dst
         match = parser.OFPMatch(**match_kwargs)
 
+        # Metric 4: False positive detection
+        if not port_level:
+            if eth_src and eth_src.lower() in LEGIT_MACS:
+                self._false_positive_count += 1
+        else:
+            if self._port_legit_pkts.get((dp.id, in_port), 0) > 0:
+                self._false_positive_count += 1
+
         # S2-5: model LEO propagation delay before the rule reaches the switch
         self._apply_control_delay()
 
-        dp.send_msg(
+        self._send(
+            dp,
             parser.OFPFlowMod(
                 datapath=dp, cookie=DROP_COOKIE, priority=DROP_PRIORITY,
                 idle_timeout=0, hard_timeout=SWITCH_DROP_TIMEOUT,
                 match=match, instructions=[],
-            )
+            ),
+            "flow_mod",
         )
         now = time.time()
         if port_level:
@@ -720,11 +838,48 @@ class ShortestPathMesh(app_manager.RyuApp):
     def _packet_out(self, dp, ports, data):
         ofp, parser = dp.ofproto, dp.ofproto_parser
         actions = [parser.OFPActionOutput(p) for p in ports]
-        dp.send_msg(
+        self._send(
+            dp,
             parser.OFPPacketOut(
                 datapath=dp, buffer_id=ofp.OFP_NO_BUFFER,
                 in_port=ofp.OFPP_CONTROLLER, actions=actions, data=data,
-            )
+            ),
+            "packet_out",
+        )
+
+    # ------------------------------------------------------------------
+    # Metric 3 helper: Read RTT percentiles from external probe CSV
+    # ------------------------------------------------------------------
+    def _read_probe_rtt_percentiles(self, window_start, window_end):
+        """
+        Read rtt_ms samples from PROBE_CSV that fall within
+        [window_start, window_end]. Returns (p50, p95) as floats or ("", "").
+        """
+        if not os.path.exists(PROBE_CSV):
+            return "", ""
+        samples = []
+        try:
+            with open(PROBE_CSV, "r", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    ts_raw = row.get("timestamp", "")
+                    rtt_raw = row.get("rtt_ms", "")
+                    if not ts_raw or not rtt_raw:
+                        continue
+                    try:
+                        ts = float(ts_raw)
+                        rtt = float(rtt_raw)
+                    except ValueError:
+                        continue
+                    if window_start <= ts <= window_end:
+                        samples.append(rtt)
+        except OSError:
+            return "", ""
+        if not samples:
+            return "", ""
+        return (
+            round(self._percentile(samples, 50), 3),
+            round(self._percentile(samples, 95), 3),
         )
 
     # ------------------------------------------------------------------
@@ -734,7 +889,8 @@ class ShortestPathMesh(app_manager.RyuApp):
         while True:
             hub.sleep(POLL_INTERVAL)
             now = time.time()
-            dt = max(now - self._last_poll_ts, 0.001)
+            window_start = self._last_poll_ts
+            dt = max(now - window_start, 0.001)
 
             # S2-7: reset attack_start_ts if attack-end file exists
             if self.mode == "strategy2" and os.path.exists(ATTACK_END_FILE):
@@ -750,8 +906,8 @@ class ShortestPathMesh(app_manager.RyuApp):
             for dp in list(self.datapaths.values()):
                 parser = dp.ofproto_parser
                 ofp = dp.ofproto
-                dp.send_msg(parser.OFPPortStatsRequest(dp, 0, ofp.OFPP_ANY))
-                dp.send_msg(parser.OFPFlowStatsRequest(dp))
+                self._send(dp, parser.OFPPortStatsRequest(dp, 0, ofp.OFPP_ANY), "port_stats_req")
+                self._send(dp, parser.OFPFlowStatsRequest(dp), "flow_stats_req")
 
             pkt_in_rate = self._packet_in_count / dt
             self._packet_in_count = 0
@@ -767,11 +923,34 @@ class ShortestPathMesh(app_manager.RyuApp):
             avg_act = sum(self._actual_hops) / len(self._actual_hops) if self._actual_hops else 0.0
             avg_sht = sum(self._shortest_hops) / len(self._shortest_hops) if self._shortest_hops else 0.0
             stretch = (avg_act / avg_sht) if avg_sht > 0 else 1.0
+            p50 = self._percentile(self._hop_stretch_samples, 50)
             p95 = self._percentile(self._hop_stretch_samples, 95)
+            p99 = self._percentile(self._hop_stretch_samples, 99)
 
             port_level_count = len(self._blocked_ports)
 
+            # Metric 1 & 2 sums
+            legit_tx_pps = sum(self._legit_flow_pps.values())
+            attack_tx_pps = sum(self._attack_flow_pps.values())
+
+            # Metric 3 RTT percentiles from probe CSV
+            rtt_p50, rtt_p95 = self._read_probe_rtt_percentiles(window_start, now)
+
+            # Metric 4 False positive rate
+            fp_rate = self._false_positive_count / max(self._mitigation_count, 1)
+
+            # Metric 5 Control-plane message rates
+            d_flow_mod = self._msg_counts["flow_mod"] - self._prev_msg_counts["flow_mod"]
+            d_group_mod = self._msg_counts["group_mod"] - self._prev_msg_counts["group_mod"]
+            d_stats_req = (
+                (self._msg_counts["port_stats_req"] - self._prev_msg_counts["port_stats_req"])
+                + (self._msg_counts["flow_stats_req"] - self._prev_msg_counts["flow_stats_req"])
+            )
+            d_packet_out = self._msg_counts["packet_out"] - self._prev_msg_counts["packet_out"]
+            self._prev_msg_counts = dict(self._msg_counts)
+
             row = {
+                # Original columns
                 "timestamp": round(now, 2),
                 "mode": self.mode,
                 "packet_in_rate_pps": round(pkt_in_rate, 2),
@@ -791,12 +970,29 @@ class ShortestPathMesh(app_manager.RyuApp):
                 "last_ttm_delivery_s": round(self._ttm_delivery_list[-1], 3) if self._ttm_delivery_list else "",
                 "last_ttm_total_s": round(self._ttm_total_list[-1], 3) if self._ttm_total_list else "",
                 "port_level_mitigations": port_level_count,
+                # Appended new columns
+                "legit_tx_pps": round(legit_tx_pps, 2),
+                "legit_dropped_pkts": self._interval_legit_drops,
+                "attack_tx_pps": round(attack_tx_pps, 2),
+                "attack_dropped_pkts": self._interval_attack_drops,
+                "rtt_ms_p50": rtt_p50,
+                "rtt_ms_p95": rtt_p95,
+                "false_positive_rate": round(fp_rate, 4),
+                "false_positive_count": self._false_positive_count,
+                "flow_mod_rate_pps": round(d_flow_mod / dt, 2),
+                "group_mod_rate_pps": round(d_group_mod / dt, 2),
+                "stats_req_rate_pps": round(d_stats_req / dt, 2),
+                "packet_out_rate_pps": round(d_packet_out / dt, 2),
+                "hop_stretch_p50": round(p50, 2),
+                "hop_stretch_p99": round(p99, 2),
             }
             self._append_csv(row)
 
             self._max_isl_pps = 0.0
             self._max_isl_util = 0.0
             self._interval_drops = 0
+            self._interval_legit_drops = 0
+            self._interval_attack_drops = 0
 
     @staticmethod
     def _percentile(samples, pct):
@@ -834,6 +1030,12 @@ class ShortestPathMesh(app_manager.RyuApp):
             util_pct = min(100.0, ((d_bytes * 8.0) / dt) / LINK_CAPACITY_BPS * 100.0)
 
             self._interval_drops += d_drops
+            # Attribute drops to legit/attack port proxies (Metrics 1 & 2)
+            if key in self._legit_ports:
+                self._interval_legit_drops += d_drops
+            if key in self._attack_ports:
+                self._interval_attack_drops += d_drops
+
             if port_no in trunks:
                 if pps > self._max_isl_pps:
                     self._max_isl_pps = pps
@@ -873,16 +1075,14 @@ class ShortestPathMesh(app_manager.RyuApp):
         now = time.time()
         self._flow_counts[dpid] = len(ev.msg.body)
 
-        if self.mode != "strategy2":
-            return
-
-        # Clean expired controller-side entries
-        for k, exp in list(self._blocked_flows.items()):
-            if now >= exp:
-                del self._blocked_flows[k]
-        for k, exp in list(self._blocked_ports.items()):
-            if now >= exp:
-                del self._blocked_ports[k]
+        # Clean expired controller-side entries (strategy2)
+        if self.mode == "strategy2":
+            for k, exp in list(self._blocked_flows.items()):
+                if now >= exp:
+                    del self._blocked_flows[k]
+            for k, exp in list(self._blocked_ports.items()):
+                if now >= exp:
+                    del self._blocked_ports[k]
 
         trunks = self.trunk_ports.get(dpid, set())
         for stat in ev.msg.body:
@@ -891,7 +1091,7 @@ class ShortestPathMesh(app_manager.RyuApp):
             in_port = stat.match.get("in_port")
             eth_src = stat.match.get("eth_src")
             eth_dst = stat.match.get("eth_dst")
-            if in_port is None or in_port in trunks:
+            if in_port is None:
                 continue
 
             key = (dpid, in_port, eth_src, eth_dst)
@@ -900,7 +1100,30 @@ class ShortestPathMesh(app_manager.RyuApp):
             if prev is None:
                 continue
             dt = max(now - prev[1], 0.001)
-            pps = _safe_delta(stat.packet_count, prev[0]) / dt
+            d_pkts = _safe_delta(stat.packet_count, prev[0])
+            pps = d_pkts / dt
+
+            src_lower = eth_src.lower() if eth_src else ""
+            is_legit = bool(LEGIT_MACS) and src_lower in LEGIT_MACS
+            flow_key = (dpid, in_port, eth_dst)
+            port_key = (dpid, in_port)
+
+            # Metric 1: Legitimate flow tracking across switches
+            if is_legit:
+                self._legit_flow_pps[flow_key] = pps
+                self._legit_ports.add(port_key)
+                self._port_legit_pkts[port_key] = (
+                    self._port_legit_pkts.get(port_key, 0) + d_pkts
+                )
+            elif in_port not in trunks:
+                # Metric 2: Non-legit traffic on host-facing ports
+                if self.mode == "strategy2" or pps >= PPS_THRESHOLD:
+                    self._attack_flow_pps[flow_key] = pps
+                    self._attack_ports.add(port_key)
+
+            # Existing Strategy 2 reactive detection (unchanged)
+            if self.mode != "strategy2" or in_port in trunks:
+                continue
 
             if pps >= PPS_THRESHOLD and key not in self._blocked_flows:
                 if self._attack_start_ts is None:
