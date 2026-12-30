@@ -205,9 +205,3 @@ python3.9 compare_metrics.py
 * **Ryu / Python version errors:** Make sure your `ryu-env` virtual environment (Python 3.9) is activated before calling `ryu-manager`.
 * **No CSVs found in `results/`:** `compare_metrics.py` automatically falls back to `/tmp/`, so check that `/tmp/metrics_<mode>.csv` and `/tmp/legit_probe_<mode>.csv` exist after your run.
 * **OpenFlow version mismatch:** Verify your Open vSwitch bridges are using OpenFlow 1.3 (`ovs-vsctl show` and `ovs-ofctl -O OpenFlow13 dump-flows <switch>`).
-
-```
-
-To preview how it will look on GitHub right inside VS Code before pushing, press **`Ctrl+Shift+V`** (or click the preview icon in the top-right corner of the editor tab).
-
-```
