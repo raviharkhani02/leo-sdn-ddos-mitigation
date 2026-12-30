@@ -1,6 +1,4 @@
-Copy the entire block below and paste it straight into your `README.md` file in VS Code. Once you save and push it to GitHub, it will render with the exact headings, tables, and code blocks shown here (with `matrics_all.py` removed).
 
-```markdown
 # LEO Satellite SDN DDoS Mitigation
 
 An experimental testbed for detecting and mitigating DDoS attacks in **Low Earth Orbit (LEO) satellite constellation networks** using **Software-Defined Networking (SDN)**. Built with **Ryu** (OpenFlow 1.3) and **Mininet**, this project simulates a 3×3 satellite grid topology and compares a `baseline` controller against two reactive mitigation strategies (`strategy1` and `strategy2`).
