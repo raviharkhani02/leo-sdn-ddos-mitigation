@@ -1,3 +1,4 @@
+
 # LEO Satellite SDN DDoS Mitigation
 
 An experimental testbed for detecting and mitigating DDoS attacks in Low Earth Orbit (LEO) satellite constellation networks using Software-Defined Networking (SDN). Built with **Ryu** (OpenFlow 1.3) and **Mininet**, this project simulates a scalable satellite grid topology (default 3×3, expandable up to 100+ nodes) and compares a `baseline` controller against two reactive mitigation strategies (`strategy1` and `strategy2`).
@@ -20,7 +21,8 @@ An experimental testbed for detecting and mitigating DDoS attacks in Low Earth O
 
 ```
 leo-sdn-ddos-mitigation/
-├── spr.py               # Ryu SDN controller (baseline, strategy1, strategy2 + live metrics)
+├── spr.py               # Ryu SDN controller (baseline, strategy1, strategy2 + live metrics) — FULLY WORKING
+├── my_controller.py     # Partial/half-working strategy draft — NOT used for experiments
 ├── grid_3x3.py          # Mininet satellite grid topology (OpenFlow 1.3, dynamic --rows/--cols)
 ├── legit_probe.py       # Standalone ICMP RTT and packet-loss probe for legitimate hosts
 ├── attack.sh            # Repeatable UDP flood launcher using hping3
@@ -31,12 +33,15 @@ leo-sdn-ddos-mitigation/
 
 | File | Purpose |
 | :--- | :--- |
-| `spr.py` | Ryu SDN controller implementing `baseline`, `strategy1`, and `strategy2`, plus periodic metrics logging to `/tmp/metrics_<mode>.csv`. |
+| `spr.py` | **Fully working** Ryu SDN controller implementing `baseline`, `strategy1`, and `strategy2`, plus periodic metrics logging to `/tmp/metrics_<mode>.csv`. **Use this file for all experiments.** |
+| `my_controller.py` | **Partial/half-working** strategy draft kept for reference only. **Do not use this file** — it is incomplete and not used in the experimental workflow. |
 | `grid_3x3.py` | Builds the Mininet grid topology connecting Open vSwitch (OpenFlow 1.3) switches and hosts. Supports dynamic dimensions via `--rows` and `--cols`. |
 | `legit_probe.py` | Run inside a legitimate Mininet host to measure ICMP RTT and packet loss (`/tmp/legit_probe_<mode>.csv`). |
 | `attack.sh` | Launches a repeatable UDP flood (default port 80) using `hping3` and records `/tmp/attack_start_ts` and `/tmp/attack_end_ts` for accurate TTD/TTM calculation. |
 | `compare_metrics.py` | Consolidates controller metrics and probe CSVs from `results/` (falling back to `/tmp/`) into a side-by-side comparison table. |
 | `results/` | Stores archived CSV outputs (`metrics_<mode>.csv` and `legit_probe_<mode>.csv`). |
+
+> **Important:** `my_controller.py` is a **half-working draft** of a mitigation strategy. It is **not** used in any experiment. The fully working controller is **`spr.py`** — always launch `ryu-manager spr.py` as shown in the steps below.
 
 ---
 
@@ -227,6 +232,7 @@ The script consolidates controller metrics and probe CSVs from `results/` (with 
 | **Probe not found inside Mininet** | Use absolute paths like `/home/toor/thesis/legit_probe.py` instead of `~`, because Mininet runs as `root`. |
 | **Attack script not writing timestamps** | Ensure `attack.sh` is executable and that `/tmp/` is writable. |
 | **Grid scaling issues** | Start with smaller grids (e.g., 5×5) before scaling to 10×10; monitor memory/CPU with `htop`. |
+| **Wrong controller file** | If you accidentally ran `my_controller.py`, stop it and use `spr.py` instead — `my_controller.py` is an incomplete draft and will not produce valid metrics. |
 
 ---
 
@@ -242,4 +248,4 @@ python3 --version && mn --version && ryu-manager --version && lsb_release -ds
 
 ## License
 
-This project is provided for academic and research purposes. Feel free to use and adapt it with attribution.
+This project is provided for academic and research purposes on collaboration with Romars comapny. Feel free to use and adapt it with attribution.
